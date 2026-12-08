@@ -41,10 +41,11 @@ const DEFAULT_ADMIN = "https://auth.mirasim.ai"
 const ADMIN = () => (trim(process.env.MIRASIM_ADMIN_URL) || DEFAULT_ADMIN).replace(/\/+$/, "")
 const RELAY = () => (trim(process.env.MIRASIM_RELAY_URL) || DEFAULT_RELAY).replace(/\/+$/, "")
 // the desktop client this plugin signs as; the relay reads it from the
-// signed canonical string and from x-mirasim-client. 0.0.797 is the
-// @mirasim/desktop this was checked against (0.0.786 carried the same
-// crypto core, byte for byte).
-const DEFAULT_CLIENT_VERSION = "0.0.797"
+// signed canonical string and from x-mirasim-client. 0.0.875 is the
+// @mirasim/desktop this was checked against — the one that renamed itself
+// to /Applications/Mira.app (0.0.797 and 0.0.786 carried the same crypto
+// core, byte for byte).
+const DEFAULT_CLIENT_VERSION = "0.0.875"
 
 const SESSION_PATH = "/v1/device/session"
 const MODELS_PATH = "/v1/models"

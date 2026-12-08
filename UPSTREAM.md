@@ -127,6 +127,18 @@ Authorization: Bearer <access token>        ← 不签名、不密封,8s 超时
 - **登录、设备 ticket、额度、limits、排队 503、401 换 ticket**：路径和字段与 0.0.786 逐段对过，没有要改的形状。0.0.797 新出现的 `x-mirasim-comments-token`、`/auth/aws/account`、`/v1/rentals/self/release` 不属于推理和登录。**不取**。
 - **内置 fallback catalog** 多了 `claude-fable-5-2` 和 `gemini-4-carbon`。本插件不内置这份名单，live catalog / served 里有就会出现。**不另写死**。
 
+## 客户端 0.0.875 复核（Mirasim → Mira，2026-12-08）
+
+桌面端已经改名：`@mirasim/desktop` **0.0.875**，`package.json` 的作者是 `MIRASIM, INC.`；更新器自己把 `/Applications/Mirasim.app` 改名成 `/Applications/Mira.app`（`~/Library/Application Support/@mirasim/desktop/bundle-rename.json`：`from`/`to`/`version 0.0.875`/`mode rename`，2026-12-07），并记了一次「签名换了、请重新登录」（`signature-notice.json`：`legacy: true`、`items: ["signIn"]`）。**改名只在壳上**：bundle id 仍是 `ai.mirasim.app`，URL scheme 仍是 `mirasim`，userData 仍是 `~/Library/Application Support/@mirasim`。对照用的是本机留下的 0.0.798 `server-main.cjs`（`~/.mirasim/app/0.0.798`）和正在跑的 0.0.875 包。结论：**签名、密封、中继、登录路径都没有换代；只有版本号要跟着走。**
+
+- **中继与登录域名没变**：`relay.mirasim.ai` 仍是默认 baseURL，`auth.mirasim.ai` 仍是登录，另有 `cdn-assets.mirasim.ai`、`api.pub.mirasim.ai`。包里新出现的 `mira.pro` 只是官网与文档（`www.mira.pro`、`/download`、`/docs/`、`/org/`），**没有** `relay.mira.pro` / `auth.mira.pro`。**不取**：`DEFAULT_RELAY` / `DEFAULT_ADMIN` 不动。
+- **签名与密封没有换代**：仍是 `mrs-sig-v2` / `mrs-seal-v1`，`SEAL_PUBKEY` 仍是 `HlyNMMeG…Jn4=`，明文里仍只留 `x-mirasim-client` 与 `x-mirasim-enc`；签名输入仍是 `[method, path, ts, nonce, deviceId, clientVersion, credential]` 以 `\0` 连接、再拼 metadata 键值与 body，与 0.0.798 逐字一致。**已取**：`clientVersion`（规范串里）、`x-mirasim-client` 与 UA `mirasim-host/<ver> (Darwin; arch)` 由 0.0.797 改为 **0.0.875**。
+- **设备 ticket**：`POST /v1/device/session` 的 body（`{publicKey, deviceId}`）、签名里的 `credential`（账号 token）、401 换 ticket，与 0.0.798 一致。**不改**。
+- **封包里的键**：`x-mirasim-session/agent/call/turn/account/locale/collect` 都在，语义没变；0.0.875 新增的是工作区相关的可选键 `x-mirasim-repo` / `x-mirasim-git-head`，以及别的功能的 `x-mirasim-pay` / `-dial` / `-private-*` / `-git-reconnect`。**不取**（插件不从 git 工作区发推理）。
+- **路径**：`/v1/models`、`/v1/model-roster`、`/v1/limits`、`/v1/credits/activity`、`/auth/{refresh,me,oauth/providers,code,verify,mfa/poll}` 全在，形状没变。新增的 `/auth/client-signin`（登录后向 admin 报一次设备，失败不影响登录）、`/auth/enroll*`、`/auth/connectors/*`、`/v1/pay/*`、`/v1/data/*`、`/v1/decisions` 不属于推理与登录；0.0.798 的 `/v1/subscriptions*`、`/v1/machines`、`/v1/users/me/balance` 反而没了（插件本来就没用）。**不取**。
+- **中继多了一类硬拒绝**：403 `client_outdated`（原文「this client is not supported; please upgrade to the latest mirasim client」）——版本太低会被直接拒。插件把推理响应原样转发，这类拒绝现在按中继原文出现；要提前避开，就把 `MIRASIM_CLIENT_VERSION` 指到当时桌面端的版本。
+- **媒体能力**：roster 的模态列表多了 `audio`（0.0.798 只有 `text`/`image`）。magpie 侧用不到音频输入，**不取**（插件仍只标 image）。
+
 ## 测试
 
 `node test.mjs`（签名/密封字节级交叉验证 + 归一化/别名/队列单元用例）
