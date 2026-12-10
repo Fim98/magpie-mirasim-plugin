@@ -4,6 +4,9 @@
 // opened. Run: bun mirasim-plugin/e2e.mjs
 import { createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, verify as cryptoVerify, randomUUID } from "node:crypto"
 import { createServer } from "node:http"
+import { mkdtempSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 // ---- the fake services -----------------------------------------------------------
 
@@ -19,6 +22,7 @@ const TICKET = "ticket-abc"
 const state = {
   refreshes: 0, // refresh-token trades the admin saw
   sessionMints: 0, // device sessions the relay minted
+  catalogCalls: 0, // /v1/models and /v1/model-roster reads
   messageCalls: [], // what /v1/messages got: {headers, body}
   responseCalls: [],
   ticketCalls: 0, // requests the relay answered with the ticket as the credential
@@ -36,6 +40,7 @@ const PROFILE = { email: "u@example.com", plan: "pro", plan_exp: Math.floor(Date
 const MODELS = {
   data: [
     { id: "claude-sonnet-4-8", max_input_tokens: 180000 },
+    { id: "claude-budget-1", max_input_tokens: 180000 },
     { id: "claude-queue-503", max_input_tokens: 180000 },
     { id: "claude-plain-503", max_input_tokens: 180000 },
     { id: "claude-401-once", max_input_tokens: 180000 },
@@ -66,6 +71,7 @@ const ROSTER = {
     "claude-future-9": { label: "Future 9", contextWindow: 1000000, maxOutput: 128000 },
     "claude-future-10": { contextWindow: 200000, effort: ["low", " HIGH ", "high", "off", "unsupported", "max"] },
     "claude-future-11": { adaptive: true },
+    "claude-budget-1": { contextWindow: 200000, maxOutput: 64000, adaptive: false, effort: ["low", "high"] },
   },
 }
 const LIMITS_NORMAL = {
@@ -284,6 +290,7 @@ const relay = createServer((req, res) => {
     if (credential === TICKET) state.ticketCalls++
     else if (credential === currentAccess || credential === ADMIN_TOKEN || credential === ADMIN_TOKEN_2) state.accessCalls++
     if (req.url === "/v1/models" && req.method === "GET") {
+      state.catalogCalls++
       checkSignature(req, "", devicePublicB6, credential, t)
       if (state.modelsRegionBlocked) {
         res.writeHead(429, { "Content-Type": "application/json" })
@@ -292,6 +299,7 @@ const relay = createServer((req, res) => {
       return json(MODELS)
     }
     if (req.url === "/v1/model-roster" && req.method === "GET") {
+      state.catalogCalls++
       return json(ROSTER)
     }
     if (req.url === "/v1/limits" && req.method === "GET") {
@@ -404,6 +412,8 @@ async function main() {
   process.env.MIRASIM_CLIENT_VERSION = "0.0.875"
   // a two-step confirmation opens a page; the test must not open one
   process.env.MIRASIM_NO_OPEN = "1"
+  // the shared catalog lives under XDG_CONFIG_HOME; keep it out of the caller's
+  process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "mirasim-e2e-"))
 
   const mod = await import("./index.mjs")
   const internals = mod._internal
@@ -426,22 +436,32 @@ async function main() {
   t.eq(result.access, currentAccess, "the access token is kept")
   t.eq(result.refresh, currentRefresh, "the refresh token is kept")
   t.ok(result.deviceKey.includes("BEGIN PRIVATE KEY"), "a device key is made")
-  t.ok(result.models.includes("claude-sonnet-4-8"), "the catalog is kept")
-  t.ok(result.roster.includes("glm-5"), "the roster is kept")
+  t.ok(result.snapshot, "the record names a shared snapshot")
+  const catalogs = join(process.env.XDG_CONFIG_HOME, "magpie", "plugin-state", "mirasim", "catalogs")
+  const snap = JSON.parse(readFileSync(join(catalogs, result.snapshot + ".json"), "utf8"))
+  t.ok(snap.models.includes("claude-sonnet-4-8"), "the catalog is kept in the shared snapshot")
+  t.ok(snap.roster.includes("glm-5"), "the roster is kept in the shared snapshot")
+  t.ok(readFileSync(join(catalogs, "current.json"), "utf8").includes("claude-sonnet-4-8"), "current.json serves the catalog")
+  t.ok(!("models" in result) && !("roster" in result), "the record carries no per-account catalog")
   t.eq(result.email, PROFILE.email, "the email is kept")
   t.eq(result.plan, "pro", "the plan is kept")
   // as the host's save keeps it: the tokens and what the plugin named beside
   const { type: _t, provider: _p, ...record } = result
   saved = { type: "oauth", ...record }
   t.ok(saved.access && saved.deviceKey, "the record is saved")
+  t.ok(saved.snapshot && !("models" in saved) && !("roster" in saved), "the saved record is the shared form")
 
-  // the catalog, narrowed the way the official client narrows it: no dated
-  // twin, no namespaced id, no placeholder
-  const ids = internals.parseModels(result.models).map((m) => m.id)
+  // the shared catalog, narrowed the way the official client narrows it: no
+  // dated twin, no namespaced id, no placeholder — and answered without
+  // asking the relay again
+  const catalogCalls = state.catalogCalls
+  const listed = await plugin.provider.models({ models: {} }, { auth: saved })
+  const ids = Object.keys(listed)
   t.ok(!ids.includes("claude-haiku-4-5-20251001"), "the dated twin is dropped")
   t.ok(!ids.includes("provider/model"), "namespaced ids are dropped")
   t.ok(!ids.includes("*"), "the placeholder is dropped")
   t.ok(ids.includes("claude-haiku-4-5"), "the plain twin stays")
+  t.eq(state.catalogCalls, catalogCalls, "the shared catalog is served without another relay call")
   t.ok(state.sessionMints === 1, "a device session was minted to validate the credential")
 
   // ---- a request through the loader
@@ -468,6 +488,21 @@ async function main() {
   t.ok(!("budget_tokens" in sent.thinking), "the budget is gone")
   t.ok((sent.model = "claude-sonnet-4-8"), "the model is as asked")
   t.ok((state.messageCalls[0].headers["anthropic-beta"] ?? "").includes("context-1m-2025-08-07"), "the other beta stays")
+
+  // the roster, not the family default, picks the thinking form: this model is
+  // declared token-budget (adaptive:false); without the roster it would be sent
+  // as adaptive effort
+  const budgeted = await loader.fetch(loader.baseURL + "/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Anthropic-Version": "2023-06-01" },
+    body: JSON.stringify({ model: "claude-budget-1", max_tokens: 64000, thinking: { type: "enabled", budget_tokens: 20000 }, messages: [{ role: "user", content: "hi" }] }),
+  })
+  t.eq(budgeted.status, 200, "the budgeted request answers")
+  await budgeted.text()
+  t.eq(state.messageCalls.length, 2, "two calls were made")
+  const sentBudgeted = state.messageCalls[1].body
+  t.eq(sentBudgeted.thinking.type, "enabled", "the roster keeps the model on a token budget")
+  t.eq(sentBudgeted.thinking.budget_tokens, 20000, "the budget is kept")
   t.ok(state.ticketCalls >= 1, "the request was sent with the ticket")
 
   // the relay serves Messages only to the Mirasim client or Claude Code: a
