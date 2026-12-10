@@ -8,7 +8,7 @@
 
 - 浏览器登录（GitHub / Google），或邮箱验证码登录；账号开了两步验证时，验证码登录会打开确认页并轮询到确认完成
 - 请求按官方桌面客户端（0.0.875，即已改名为 `Mira.app` 的那一版）的方式签名（Ed25519 设备密钥 + X25519/ChaCha20-Poly1305 密封），每次推理带上 `x-mirasim-call` 与 `x-mirasim-turn`（并由 turn 派生 `traceparent`），`x-mirasim-client` 报当前客户端版本
-- 模型列表与 reasoning 档位来自账号自己的 roster：roster 带 `served` 时就是这份名单（与桌面端一致，含 Grok、MiMo），没有时才退回 catalog 并按家族前缀收窄；下架的模型不列
+- 模型列表与 reasoning 档位来自 relay 的 roster：roster 带 `served` 时就是这份名单（与桌面端一致，含 Grok、MiMo），没有时才退回 catalog 并按家族前缀收窄；下架的模型不列。relay 的 roster 按 plan 给、不按账号分，所以插件只留一份共享快照：`$XDG_CONFIG_HOME/magpie/plugin-state/mirasim/catalogs/current.json` 是最新答案，`<sha>.json` 供旧记录按名引用，记录本身只存 `snapshot`。超过 15 分钟时，下一次 models 查询会经宿主刷新一次（轮换后的 token 由宿主落盘）。
 - 用量（额度窗口）来自 relay 的 limits 路由；额度本身（客户端「个人额度」那张卡的数字、明细与到期）来自 `/v1/credits/activity`，两者一起画一张卡：`30d ███ 83.97 / 85.91 · 98% left`。limits 给一个世纪以后的重置时间时（relay 从 2026-10-23 起这么回）只保留用量，不再显示这个倒计时；limits 一条窗口都没有时，只用额度账本画卡
 - Claude/DeepSeek/GLM/Kimi/Gemini 走 Anthropic Messages，GPT 走 OpenAI Responses
 - 所有 relay 模型标注为支持图片输入

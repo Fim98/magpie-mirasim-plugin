@@ -32,6 +32,8 @@ import {
 } from "node:crypto"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
+import { mkdirSync, existsSync, writeFileSync, renameSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { join } from "node:path"
 
 const ID = "mirasim"
 const DEFAULT_RELAY = "https://relay.mirasim.ai"
@@ -1480,6 +1482,7 @@ async function successWith(access, refresh) {
   } catch (e) {
     return { type: "failed", error: "Mirasim: " + String(e?.message ?? e) }
   }
+  const snapshot = saveSnapshot(models, roster)
   return {
     type: "success",
     provider: ID,
@@ -1491,8 +1494,7 @@ async function successWith(access, refresh) {
     ...(a.plan ? { plan: a.plan } : {}),
     ...(a.planExpiresAt ? { planExpiresAt: a.planExpiresAt } : {}),
     deviceKey,
-    models,
-    roster,
+    ...(snapshot ? { snapshot } : {}),
   }
 }
 
@@ -1862,6 +1864,14 @@ export async function MirasimAuthPlugin({ client }) {
         throw new SignInGone("Mirasim: " + String(e?.message ?? e))
       }
       const next = withTokens(a, p.access_token, p.refresh_token, p.expires_in)
+      // an older record still keeps the catalog inline; move it to the shared
+      // snapshot as it is written back, so a renewal never carries it forward
+      if (next.models || next.roster) {
+        const key = saveSnapshot(next.models ?? "", next.roster ?? "")
+        delete next.models
+        delete next.roster
+        if (key) next.snapshot = key
+      }
       renewals.add(next)
       await client.auth.set({ path: { id: ID }, body: next })
       return next
@@ -1882,7 +1892,12 @@ export async function MirasimAuthPlugin({ client }) {
     } catch {
       roster = ""
     }
-    await client.auth.set({ path: { id: ID }, body: { ...cred, models: JSON.stringify(raw), roster } }).catch(() => {})
+    const modelsText = JSON.stringify(raw)
+    const snapshot = saveSnapshot(modelsText, roster)
+    const keep = { ...cred }
+    delete keep.models
+    delete keep.roster
+    await client.auth.set({ path: { id: ID }, body: { ...keep, ...(snapshot ? { snapshot } : {}) } }).catch(() => {})
     return { parsed, roster: roster ? parseRoster(JSON.parse(roster)) : null }
   }
 
@@ -1939,7 +1954,7 @@ export async function MirasimAuthPlugin({ client }) {
     const s = stateOf(cred)
     let out
     try {
-      out = normalizeBody(body, cred.roster ? parseRoster(JSON.parse(cred.roster)) : null)
+      out = normalizeBody(body, rosterOf(cred))
       out = rewriteUpstreamModel(out)
     } catch (e) {
       return errorResponse({ status: 502, message: String(e?.message ?? e) })
@@ -2084,6 +2099,23 @@ export async function MirasimAuthPlugin({ client }) {
     provider: {
       id: ID,
       async models(provider, { auth } = {}) {
+        const shared = sharedCatalog()
+        if (shared) {
+          const refreshable = auth?.type === "oauth" && auth.access && auth.deviceKey
+          if (refreshable && !sharedRefreshing && Date.now() > sharedRetryAt && newestSnapshotAgeMs() > CATALOG_TTL_MS) {
+            sharedRefreshing = (async () => {
+              try {
+                await models(await fresh(async () => auth), true)
+                sharedMemo = null
+              } catch {
+                sharedRetryAt = Date.now() + CATALOG_RETRY_MS
+              } finally {
+                sharedRefreshing = null
+              }
+            })()
+          }
+          return shared
+        }
         if (auth?.type !== "oauth" || !auth.access || !auth.deviceKey) return provider.models
         let cred
         try {
@@ -2166,21 +2198,140 @@ function listedCatalog(parsed, roster) {
   return Object.fromEntries(Object.entries(listed).filter(([id]) => !gone.has(id.toLowerCase().trim())))
 }
 
+const SNAPSHOT_DIR = join(process.env.XDG_CONFIG_HOME || join(process.env.HOME || ".", ".config"), "magpie", "plugin-state", "mirasim", "catalogs")
+// current.json is the answer the provider serves now; <key>.json keeps the
+// same answer under its content hash, for a record that still names it.
+const SNAPSHOT_CURRENT = join(SNAPSHOT_DIR, "current.json")
+function snapshotKey(models, roster) {
+  const h = createHash("sha256")
+  h.update(String(models ?? ""))
+  h.update("\u0000")
+  h.update(String(roster ?? ""))
+  return h.digest("hex").slice(0, 32)
+}
+function writeSnapshot(path, models, roster) {
+  const tmp = path + ".tmp-" + process.pid + "-" + randomUUID().slice(0, 8)
+  writeFileSync(tmp, JSON.stringify({ models, roster }), { mode: 0o600 })
+  renameSync(tmp, path)
+}
+function saveSnapshot(models, roster) {
+  if (!models) return ""
+  const key = snapshotKey(models, roster)
+  try {
+    mkdirSync(SNAPSHOT_DIR, { recursive: true })
+    // Every successful fetch replaces current.json, even when the answer has
+    // not changed: its mtime is how the shared copy is known to be fresh.
+    writeSnapshot(SNAPSHOT_CURRENT, models, roster)
+    const sp = join(SNAPSHOT_DIR, key + ".json")
+    if (!existsSync(sp)) writeSnapshot(sp, models, roster)
+  } catch {}
+  return key
+}
+function readSnapshotFile(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"))
+  } catch {
+    return null
+  }
+}
+function readSnapshot(key) {
+  if (!key) return null
+  return readSnapshotFile(join(SNAPSHOT_DIR, key + ".json"))
+}
+
+// rosterOf is the account's roster: from its shared snapshot, or from an older
+// record that still carries it inline.
+function rosterOf(auth) {
+  const snap = readSnapshot(auth?.snapshot)
+  const text = snap?.roster ?? auth?.roster
+  try {
+    return text ? parseRoster(JSON.parse(text)) : null
+  } catch {
+    return null
+  }
+}
+
+// snapshotCatalog turns one stored snapshot into OpenCode's listed shape.
+function snapshotCatalog(snap) {
+  if (!snap?.models) return null
+  try {
+    let roster = null
+    try {
+      roster = snap.roster ? parseRoster(JSON.parse(snap.roster)) : null
+    } catch {
+      roster = null
+    }
+    return listedCatalog(parseModels(JSON.parse(snap.models)), roster)
+  } catch {
+    return null
+  }
+}
+
+// sharedCatalog is the one catalog every account of this provider serves: the
+// relay answers a roster per plan, not per account, so one stored answer stands
+// for all of them. current.json is the newest; the hashed copies are what old
+// records may still name, and what an installation before current.json has.
+let sharedMemo = null
+let sharedMemoAt = 0
+function sharedCatalog() {
+  const now = Date.now()
+  if (sharedMemo && now - sharedMemoAt < 60_000) return sharedMemo
+  let best = snapshotCatalog(readSnapshotFile(SNAPSHOT_CURRENT))
+  if (!best) {
+    let bestCount = 0
+    try {
+      for (const name of readdirSync(SNAPSHOT_DIR)) {
+        if (!name.endsWith(".json") || name === "current.json") continue
+        const listed = snapshotCatalog(readSnapshot(name.slice(0, -5)))
+        const count = listed ? Object.keys(listed).length : 0
+        if (count > bestCount) {
+          best = listed
+          bestCount = count
+        }
+      }
+    } catch {}
+  }
+  if (best) {
+    sharedMemo = best
+    sharedMemoAt = now
+  }
+  return best
+}
+
+// A stored catalog ages: the relay adds and retires models. When current.json
+// is older than TTL, the first account to ask refreshes it once through the
+// host, so a rotated token is persisted rather than dropped. A failed refresh
+// backs off before another account tries.
+const CATALOG_TTL_MS = 15 * 60_000
+const CATALOG_RETRY_MS = 5 * 60_000
+let sharedRefreshing = null
+let sharedRetryAt = 0
+function newestSnapshotAgeMs() {
+  try {
+    return Date.now() - statSync(SNAPSHOT_CURRENT).mtimeMs
+  } catch {}
+  let newest = 0
+  try {
+    for (const name of readdirSync(SNAPSHOT_DIR)) {
+      if (!name.endsWith(".json") || name === "current.json") continue
+      const t = statSync(join(SNAPSHOT_DIR, name)).mtimeMs
+      if (t > newest) newest = t
+    }
+  } catch {}
+  return newest ? Date.now() - newest : Infinity
+}
+
 // fallbackCatalog is the catalog the account's own record keeps, used when the
 // relay cannot be asked. An empty list is not a cosmetic loss: magpie reads a
 // provider with no models as "no endpoint configured" and refuses every call
 // in its own routing, with a 502, before the plugin's fetch is ever reached.
 function fallbackCatalog(provider, auth) {
   try {
-    const raw = auth?.models ? JSON.parse(auth.models) : null
+    const snap = readSnapshot(auth?.snapshot)
+    const modelsText = snap?.models ?? auth?.models
+    const raw = modelsText ? JSON.parse(modelsText) : null
     if (raw) {
-      let roster = null
-      try {
-        roster = auth?.roster ? parseRoster(JSON.parse(auth.roster)) : null
-      } catch {
-        roster = null
-      }
-      const listed = listedCatalog(parseModels(raw), roster)
+      const listed = listedCatalog(parseModels(raw), rosterOf(auth))
       if (listed) return listed
     }
   } catch {}
